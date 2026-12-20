@@ -1,0 +1,192 @@
+import com.kang.adblocker.BlockRules;
+import com.kang.adblocker.Dns;
+import com.kang.adblocker.IpUdp;
+import com.kang.adblocker.Prefs;
+
+import java.io.ByteArrayOutputStream;
+import java.util.Arrays;
+import java.util.HashSet;
+
+/** Desktop tests: DNS parse/blocked-response, IPv4/IPv6 UDP round-trip + checksums, rule matching. */
+public class AdBlockTest {
+    static int checks = 0;
+
+    static void ok(boolean cond, String msg) {
+        checks++;
+        if (!cond) throw new AssertionError("FAIL: " + msg);
+    }
+
+    static byte[] dnsQuery(int id, String name, int qtype, boolean edns) {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        o.write(id >> 8); o.write(id & 0xff);
+        o.write(0x01); o.write(0x00);            // RD
+        o.write(0); o.write(1);                  // QDCOUNT
+        o.write(0); o.write(0);
+        o.write(0); o.write(0);
+        o.write(0); o.write(edns ? 1 : 0);       // ARCOUNT
+        for (String label : name.split("\\.")) {
+            o.write(label.length());
+            for (char c : label.toCharArray()) o.write(c);
+        }
+        o.write(0);
+        o.write(qtype >> 8); o.write(qtype & 0xff);
+        o.write(0); o.write(1);
+        if (edns) {                              // OPT record
+            o.write(0); o.write(0); o.write(41);
+            o.write(0x10); o.write(0x00);
+            o.write(0); o.write(0); o.write(0); o.write(0);
+            o.write(0); o.write(0);
+        }
+        return o.toByteArray();
+    }
+
+    public static void main(String[] args) {
+        // --- DNS parsing ---
+        byte[] q1 = dnsQuery(0x1234, "googleads.g.doubleclick.net", 1, true);
+        Dns.Query p1 = Dns.parseQuery(q1, q1.length);
+        ok(p1 != null, "parse A query");
+        ok(p1.id == 0x1234, "id");
+        ok("googleads.g.doubleclick.net".equals(p1.name), "name: " + p1.name);
+        ok(p1.qtype == 1, "qtype A");
+
+        byte[] q2 = dnsQuery(0x99, "Example.COM", 28, false);
+        Dns.Query p2 = Dns.parseQuery(q2, q2.length);
+        ok(p2 != null && "example.com".equals(p2.name) && p2.qtype == 28, "parse AAAA + lowercase");
+
+        ok(Dns.parseQuery(new byte[10], 10) == null, "short packet rejected");
+        byte[] resp = dnsQuery(1, "a.com", 1, false);
+        resp[2] = (byte) 0x81; resp[3] = (byte) 0x80;   // QR=1
+        ok(Dns.parseQuery(resp, resp.length) == null, "response rejected as query");
+        byte[] trunc = Arrays.copyOf(q1, 16);
+        ok(Dns.parseQuery(trunc, trunc.length) == null, "truncated rejected");
+
+        // --- Blocked responses ---
+        byte[] blocked = Dns.buildBlockedResponse(q1, q1.length, p1);
+        ok(((blocked[2] & 0x80) != 0), "QR set");
+        ok((blocked[3] & 0x0f) == 0, "RCODE NOERROR");
+        ok((((blocked[6] & 0xff) << 8) | (blocked[7] & 0xff)) == 1, "ANCOUNT=1");
+        ok((((blocked[10] & 0xff) << 8) | (blocked[11] & 0xff)) == 0, "ARCOUNT=0 (EDNS dropped)");
+        int ansOff = p1.questionEnd;
+        ok((blocked[ansOff] & 0xff) == 0xc0 && (blocked[ansOff + 1] & 0xff) == 0x0c, "answer name pointer");
+        ok(blocked[blocked.length - 1] == 0 && blocked[blocked.length - 4] == 0, "A answer 0.0.0.0");
+
+        byte[] blocked6 = Dns.buildBlockedResponse(q2, q2.length, p2);
+        ok(blocked6.length == p2.questionEnd + 12 + 16, "AAAA answer length");
+        boolean allZero = true;
+        for (int i = blocked6.length - 16; i < blocked6.length; i++) if (blocked6[i] != 0) allZero = false;
+        ok(allZero, "AAAA answer ::");
+
+        byte[] qHttps = dnsQuery(7, "example.com", 65, false);   // HTTPS/SVCB
+        Dns.Query pH = Dns.parseQuery(qHttps, qHttps.length);
+        byte[] blockedH = Dns.buildBlockedResponse(qHttps, qHttps.length, pH);
+        ok((((blockedH[6] & 0xff) << 8) | (blockedH[7] & 0xff)) == 0, "HTTPS type -> NODATA");
+
+        // --- IPv4 UDP round trip ---
+        byte[] src4 = {10, 8, 0, 2}, dst4 = {10, 8, 0, 1};
+        byte[] pkt4 = IpUdp.build4(src4, dst4, 53000, 53, q1, q1.length);
+        IpUdp.Packet pk4 = IpUdp.parse(pkt4, pkt4.length);
+        ok(pk4 != null && pk4.version == 4 && pk4.dstPort == 53 && pk4.srcPort == 53000, "v4 parse");
+        ok(Arrays.equals(pk4.payload, q1), "v4 payload intact");
+        ok(IpUdp.checksum(pkt4, 0, 20) == 0, "v4 header checksum valid");
+        ok(verifyUdpChecksum(4, pkt4, 20) == 0, "v4 UDP checksum valid");
+        byte[] reply4 = IpUdp.buildReply(pk4, blocked, blocked.length);
+        IpUdp.Packet rp4 = IpUdp.parse(reply4, reply4.length);
+        ok(rp4 != null && rp4.srcPort == 53 && rp4.dstPort == 53000, "v4 reply ports swapped");
+        ok(Arrays.equals(rp4.srcAddr, dst4) && Arrays.equals(rp4.dstAddr, src4), "v4 reply addrs swapped");
+        ok(verifyUdpChecksum(4, reply4, 20) == 0, "v4 reply UDP checksum valid");
+
+        // --- IPv6 UDP round trip ---
+        byte[] src6 = new byte[16], dst6 = new byte[16];
+        src6[0] = (byte) 0xfd; src6[15] = 2;
+        dst6[0] = (byte) 0xfd; dst6[15] = 1;
+        byte[] pkt6 = IpUdp.build6(src6, dst6, 53001, 53, q2, q2.length);
+        IpUdp.Packet pk6 = IpUdp.parse(pkt6, pkt6.length);
+        ok(pk6 != null && pk6.version == 6 && pk6.dstPort == 53, "v6 parse");
+        ok(Arrays.equals(pk6.payload, q2), "v6 payload intact");
+        ok(verifyUdpChecksum(6, pkt6, 40) == 0, "v6 UDP checksum valid");
+        byte[] reply6 = IpUdp.buildReply(pk6, blocked6, blocked6.length);
+        ok(verifyUdpChecksum(6, reply6, 40) == 0, "v6 reply UDP checksum valid");
+        ok(IpUdp.parse(new byte[]{0x60, 0, 0}, 3) == null, "short v6 rejected");
+        byte[] tcp = IpUdp.build4(src4, dst4, 1, 2, q1, q1.length);
+        tcp[9] = 6;
+        ok(IpUdp.parse(tcp, tcp.length) == null, "non-UDP rejected");
+
+        // --- Rules ---
+        BlockRules rules = new BlockRules();
+        ok(rules.isBlocked("doubleclick.net"), "builtin exact");
+        ok(rules.isBlocked("googleads.g.doubleclick.net"), "builtin subdomain");
+        ok(!rules.isBlocked("example.com"), "normal domain allowed");
+        ok(!rules.isBlocked("notdoubleclick.net"), "suffix must be label-aligned");
+        ok(!rules.isBlocked("doubleclick.net.evil.com"), "blocked name as subdomain of other allowed");
+        ok(rules.builtinCount() > 150, "builtin count " + rules.builtinCount());
+        // Taiwan ad networks added vc2
+        ok(rules.isBlocked("ssp.tenmax.io"), "tenmax ssp blocked");
+        ok(rules.isBlocked("api.popin.cc"), "popin blocked");
+        ok(rules.isBlocked("onead.onevision.com.tw"), "onead blocked");
+        ok(rules.isBlocked("ussp.hinet.net"), "hinet ussp blocked");
+        ok(!rules.isBlocked("www.hinet.net"), "hinet content not blocked");
+        ok(!rules.isBlocked("www.4gamers.com.tw"), "4gamers itself not blocked");
+        ok(!rules.isBlocked("www.google.com"), "google content not blocked");
+        // DoH endpoints added vc3 (secure DNS bypass)
+        ok(rules.isBlocked("dns.google"), "google doh blocked");
+        ok(rules.isBlocked("cloudflare-dns.com"), "cloudflare doh blocked");
+        ok(rules.isBlocked("mozilla.cloudflare-dns.com"), "mozilla doh blocked");
+        ok(rules.isBlocked("chrome.cloudflare-dns.com"), "chrome doh blocked");
+        ok(rules.isBlocked("dns.quad9.net"), "quad9 doh blocked");
+        ok(rules.isBlocked("doh.opendns.com"), "opendns doh blocked");
+        ok(rules.isBlocked("dns.adguard-dns.com"), "adguard doh blocked");
+        ok(rules.isBlocked("dns.nextdns.io"), "nextdns doh blocked");
+        ok(rules.isBlocked("dns.alidns.com"), "alidns doh blocked");
+        ok(rules.isBlocked("doh.pub"), "dnspod doh blocked");
+        ok(!rules.isBlocked("google.com"), "google.com itself not blocked");
+        ok(!rules.isBlocked("www.cloudflare.com"), "cloudflare.com itself not blocked");
+        ok(!rules.isBlocked("nextdns.io"), "nextdns.io itself not blocked");
+
+        rules.setUserLists(new HashSet<String>(Arrays.asList("doubleclick.net")),
+                new HashSet<String>(Arrays.asList("ads.example.com")));
+        ok(!rules.isBlocked("googleads.g.doubleclick.net"), "whitelist wins over builtin");
+        ok(rules.isBlocked("x.ads.example.com"), "user block subdomain");
+        ok(!rules.isBlocked("example.com"), "user block does not overreach");
+
+        ok("ads.example.com".equals(BlockRules.normalize("https://Ads.Example.com/path")), "normalize url");
+        ok("example.com".equals(BlockRules.normalize("*.example.com.")), "normalize wildcard/dot");
+        ok(BlockRules.normalize("not a domain") == null, "normalize rejects spaces");
+        ok(BlockRules.normalize("localhost") == null, "normalize rejects no-dot");
+        ok(BlockRules.normalize("") == null, "normalize rejects empty");
+
+        // Malicious / scam blocking (vc7)
+        BlockRules mal = new BlockRules();
+        ok(mal.category("cathay-tw.com") == BlockRules.CAT_MALICIOUS, "scam domain malicious");
+        ok(mal.category("park.cathay-tw.com") == BlockRules.CAT_MALICIOUS, "scam subdomain malicious");
+        ok(mal.category("amazon-taiwan.shop") == BlockRules.CAT_MALICIOUS, "fake amazon malicious");
+        ok(mal.category("myship-711-com-tw.example.top") == BlockRules.CAT_MALICIOUS, "fake myship pattern");
+        ok(mal.category("famistore.famiport.com.tw.example.fun") == BlockRules.CAT_MALICIOUS, "fake famistore pattern");
+        ok(mal.category("www.cathaybk.com.tw") == BlockRules.CAT_ALLOW, "real cathay bank allowed");
+        ok(mal.category("www.7-11.com.tw") == BlockRules.CAT_ALLOW, "real 7-11 allowed");
+        ok(mal.category("doubleclick.net") == BlockRules.CAT_AD, "ad category distinct");
+        ok(BlockRules.maliciousCount() > 100, "malicious count " + BlockRules.maliciousCount());
+        mal.setMaliciousEnabled(false);
+        ok(mal.category("cathay-tw.com") == BlockRules.CAT_ALLOW, "malicious toggle off allows");
+        mal.setMaliciousEnabled(true);
+        mal.setUserLists(new HashSet<String>(Arrays.asList("cathay-tw.com")), null);
+        ok(mal.category("park.cathay-tw.com") == BlockRules.CAT_ALLOW, "whitelist wins over malicious");
+
+        // Pause countdown helper (vc6)
+        ok(Prefs.pauseMinutesLeft(0, 1000) == 0, "not paused -> 0");
+        ok(Prefs.pauseMinutesLeft(1000, 2000) == 0, "expired -> 0");
+        ok(Prefs.pauseMinutesLeft(1000 + 5 * 60000, 1000) == 5, "5 min left");
+        ok(Prefs.pauseMinutesLeft(1000 + 4 * 60000 + 1, 1000) == 5, "rounds up");
+        ok(Prefs.pauseMinutesLeft(1000 + 30000, 1000) == 1, "last minute -> 1");
+
+        System.out.println("AdBlockTest OK (" + checks + " checks), builtin=" + rules.builtinCount()
+                + ", malicious=" + BlockRules.maliciousCount());
+    }
+
+    /** Recompute checksum over pseudo-header + UDP segment; valid packet sums to 0. */
+    static int verifyUdpChecksum(int version, byte[] pkt, int udpOff) {
+        int udpLen = ((pkt[udpOff + 4] & 0xff) << 8) | (pkt[udpOff + 5] & 0xff);
+        byte[] src = version == 4 ? Arrays.copyOfRange(pkt, 12, 16) : Arrays.copyOfRange(pkt, 8, 24);
+        byte[] dst = version == 4 ? Arrays.copyOfRange(pkt, 16, 20) : Arrays.copyOfRange(pkt, 24, 40);
+        return IpUdp.udpChecksum(version, src, dst, pkt, udpOff, udpLen);
+    }
+}
