@@ -7,9 +7,10 @@ BT="$ANDROID_HOME/build-tools/34.0.0"
 ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 export PATH="$JAVA_HOME/bin:$PATH"
 export _JAVA_OPTIONS="${_JAVA_OPTIONS:--Xmx640m}"
-VERSION_CODE="${VERSION_CODE:-1}"
-sed -i "s/android:versionCode=\"[0-9]*\"/android:versionCode=\"$VERSION_CODE\"/" AndroidManifest.xml 2>/dev/null || true
-grep -q versionCode AndroidManifest.xml || sed -i "s/package=\"com.kang.adblocker\"/package=\"com.kang.adblocker\" android:versionCode=\"$VERSION_CODE\" android:versionName=\"1.0\"/" AndroidManifest.xml
+VERSION_CODE="${VERSION_CODE:-9}"
+VERSION_NAME="${VERSION_NAME:-1.1}"
+sed -i "s/android:versionCode=\"[0-9]*\"/android:versionCode=\"$VERSION_CODE\"/; s/android:versionName=\"[^\"]*\"/android:versionName=\"$VERSION_NAME\"/" AndroidManifest.xml 2>/dev/null || true
+grep -q versionCode AndroidManifest.xml || sed -i "s/package=\"com.kang.adblocker\"/package=\"com.kang.adblocker\" android:versionCode=\"$VERSION_CODE\" android:versionName=\"$VERSION_NAME\"/" AndroidManifest.xml
 rm -rf build && mkdir -p build/compiled build/gen build/classes build/dex
 "$BT/aapt2" compile --dir res -o build/compiled/res.zip
 "$BT/aapt2" link -o build/unsigned.apk -I "$ANDROID_JAR" --manifest AndroidManifest.xml -A assets --java build/gen build/compiled/res.zip

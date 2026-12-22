@@ -136,7 +136,15 @@ public final class Prefs {
     }
 
     public static void setPausedUntil(Context c, long until) {
-        sp(c).edit().putLong("pausedUntil", until).apply();
+        // commit(), not apply(): the pause must survive the process being
+        // killed or the phone rebooting right after the user taps pause.
+        sp(c).edit().putLong("pausedUntil", until).commit();
+    }
+
+    /** Pure helper (desktop-testable): a stored pause is only honoured
+     *  while it is still in the future; expired/absent means not paused. */
+    public static long normalizePausedUntil(long stored, long now) {
+        return stored > now ? stored : 0;
     }
 
     /** Pure helper (desktop-testable): minutes remaining, rounded up; 0 if not paused. */

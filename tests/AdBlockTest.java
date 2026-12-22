@@ -1,5 +1,6 @@
 import com.kang.adblocker.BlockRules;
 import com.kang.adblocker.Dns;
+import com.kang.adblocker.ForwardPolicy;
 import com.kang.adblocker.IpUdp;
 import com.kang.adblocker.Prefs;
 
@@ -40,7 +41,7 @@ public class AdBlockTest {
         return o.toByteArray();
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         // --- DNS parsing ---
         byte[] q1 = dnsQuery(0x1234, "googleads.g.doubleclick.net", 1, true);
         Dns.Query p1 = Dns.parseQuery(q1, q1.length);
@@ -178,8 +179,110 @@ public class AdBlockTest {
         ok(Prefs.pauseMinutesLeft(1000 + 4 * 60000 + 1, 1000) == 5, "rounds up");
         ok(Prefs.pauseMinutesLeft(1000 + 30000, 1000) == 1, "last minute -> 1");
 
+
+        // SERVFAIL on upstream failure (vc8): fail fast instead of dropping
+        byte[] sf = Dns.buildServfailResponse(q1, q1.length, p1);
+        ok((sf[2] & 0x80) != 0, "servfail QR set");
+        ok((sf[3] & 0x0f) == 2, "servfail RCODE=2");
+        ok((((sf[0] & 0xff) << 8) | (sf[1] & 0xff)) == 0x1234, "servfail id copied");
+        ok((((sf[6] & 0xff) << 8) | (sf[7] & 0xff)) == 0, "servfail ANCOUNT=0");
+        ok(sf.length == p1.questionEnd, "servfail keeps question only");
+        ok(Dns.isResponseTo(sf, sf.length, 0x1234), "isResponseTo match");
+        ok(!Dns.isResponseTo(sf, sf.length, 0x9999), "isResponseTo wrong id");
+        ok(!Dns.isResponseTo(q1, q1.length, 0x1234), "isResponseTo query is not response");
+        ok(!Dns.isResponseTo(new byte[5], 5, 1), "isResponseTo short rejected");
+        // YT Music / Google content domains must not be blocked (vc8 regression)
+        ok(!rules.isBlocked("music.youtube.com"), "yt music allowed");
+        ok(!rules.isBlocked("rr1---sn.googlevideo.com"), "googlevideo allowed");
+        ok(!rules.isBlocked("i.ytimg.com"), "ytimg allowed");
+        ok(!rules.isBlocked("www.googleapis.com"), "googleapis allowed");
+
+        // --- vc9 / v1.1: RCODE handling (B4) ---
+        ok(Dns.rcode(sf, sf.length) == 2, "rcode servfail=2");
+        ok(Dns.rcode(blocked, blocked.length) == 0, "rcode noerror=0");
+        byte[] refused = Dns.buildServfailResponse(q1, q1.length, p1);
+        refused[3] = (byte) ((refused[3] & 0xf0) | 5);   // RCODE=REFUSED
+        ok(Dns.rcode(refused, refused.length) == 5, "rcode refused=5");
+        byte[] nxdomain = Dns.buildServfailResponse(q1, q1.length, p1);
+        nxdomain[3] = (byte) ((nxdomain[3] & 0xf0) | 3);  // RCODE=NXDOMAIN
+        ok(Dns.rcode(nxdomain, nxdomain.length) == 3, "rcode nxdomain=3");
+        ok(Dns.rcode(new byte[5], 5) == -1, "rcode short=-1");
+        ok(Dns.rcode(null, 0) == -1, "rcode null=-1");
+        ok(ForwardPolicy.isHeldFailureRcode(2), "SERVFAIL held back");
+        ok(ForwardPolicy.isHeldFailureRcode(5), "REFUSED held back");
+        ok(!ForwardPolicy.isHeldFailureRcode(0), "NOERROR wins immediately");
+        ok(!ForwardPolicy.isHeldFailureRcode(3), "NXDOMAIN is a real answer");
+        ok(!ForwardPolicy.isHeldFailureRcode(1), "FORMERR not held");
+        ok(!ForwardPolicy.isHeldFailureRcode(-1), "invalid rcode not held");
+
+        // --- vc9: fallback only when network DNS fails / is slow (B4) ---
+        ok(ForwardPolicy.FALLBACK_DELAY_MS >= 300 && ForwardPolicy.FALLBACK_DELAY_MS <= 500,
+                "fallback delay 300-500ms: " + ForwardPolicy.FALLBACK_DELAY_MS);
+        ok(!ForwardPolicy.fallbackDue(0, false, 2, 2), "no fallback at t=0");
+        ok(!ForwardPolicy.fallbackDue(ForwardPolicy.FALLBACK_DELAY_MS - 1, false, 2, 2),
+                "no fallback before delay while network pending");
+        ok(ForwardPolicy.fallbackDue(ForwardPolicy.FALLBACK_DELAY_MS, false, 2, 2),
+                "fallback due at delay while network pending");
+        ok(ForwardPolicy.fallbackDue(0, false, 0, 0), "fallback immediate if no network DNS");
+        ok(ForwardPolicy.fallbackDue(10, false, 2, 0),
+                "fallback immediate once all network DNS failed fast");
+        ok(!ForwardPolicy.fallbackDue(10000, true, 2, 0), "fallback sent only once");
+
+        // --- vc9: pause restore normalization (B1) ---
+        ok(Prefs.normalizePausedUntil(5000, 1000) == 5000, "unexpired pause honoured");
+        ok(Prefs.normalizePausedUntil(1000, 1000) == 0, "pause expiring now cleared");
+        ok(Prefs.normalizePausedUntil(500, 1000) == 0, "expired pause cleared");
+        ok(Prefs.normalizePausedUntil(0, 1000) == 0, "no pause stays none");
+
+        // --- vc9: pool sizing actually reaches max and rejects (B5) ---
+        ok(ForwardPolicy.POOL_CORE == ForwardPolicy.POOL_MAX, "pool core==max");
+        ok(ForwardPolicy.POOL_MAX == 32, "pool max 32");
+        testPoolSaturation();
+
         System.out.println("AdBlockTest OK (" + checks + " checks), builtin=" + rules.builtinCount()
                 + ", malicious=" + BlockRules.maliciousCount());
+    }
+
+    /** With core==max, workers fill first, then the bounded queue, then
+     *  rejection (fail-fast SERVFAIL) actually happens. */
+    static void testPoolSaturation() throws Exception {
+        final java.util.concurrent.CountDownLatch started =
+                new java.util.concurrent.CountDownLatch(ForwardPolicy.POOL_CORE);
+        final java.util.concurrent.CountDownLatch release =
+                new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.ThreadPoolExecutor pool =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        ForwardPolicy.POOL_CORE, ForwardPolicy.POOL_MAX,
+                        30, java.util.concurrent.TimeUnit.SECONDS,
+                        new java.util.concurrent.ArrayBlockingQueue<Runnable>(
+                                ForwardPolicy.POOL_QUEUE));
+        try {
+            for (int i = 0; i < ForwardPolicy.POOL_CORE; i++) {
+                pool.execute(new Runnable() {
+                    @Override public void run() {
+                        started.countDown();
+                        try { release.await(10, java.util.concurrent.TimeUnit.SECONDS); }
+                        catch (InterruptedException ignored) {}
+                    }
+                });
+            }
+            ok(started.await(10, java.util.concurrent.TimeUnit.SECONDS),
+                    "all core workers started");
+            for (int i = 0; i < ForwardPolicy.POOL_QUEUE; i++) {
+                pool.execute(new Runnable() { @Override public void run() {} });
+            }
+            ok(pool.getQueue().size() == ForwardPolicy.POOL_QUEUE, "queue filled to bound");
+            boolean rejected = false;
+            try {
+                pool.execute(new Runnable() { @Override public void run() {} });
+            } catch (java.util.concurrent.RejectedExecutionException e) {
+                rejected = true;
+            }
+            ok(rejected, "excess query rejected (fail-fast) instead of queueing forever");
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
     }
 
     /** Recompute checksum over pseudo-header + UDP segment; valid packet sums to 0. */

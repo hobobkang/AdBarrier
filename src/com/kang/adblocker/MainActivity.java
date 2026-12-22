@@ -143,7 +143,7 @@ public class MainActivity extends Activity {
         Button clearBtn = smallButton("清除紀錄");
         clearBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                Prefs.clearStats(MainActivity.this);
+                AdBlockVpnService.clearStats(MainActivity.this);
                 refresh();
             }
         });
@@ -190,7 +190,8 @@ public class MainActivity extends Activity {
         root.addView(section("說明"));
         TextView help = text(
                 "開啟後，手機的 DNS 查詢會先經過這支手機自己檢查：廣告與追蹤網域直接擋下，"
-                + "正常查詢才送到你網路原本的 DNS。流量不會送到任何外部伺服器，也不上傳查詢紀錄。\n\n"
+                + "正常查詢送到你網路原本的 DNS；網路 DNS 沒回應時，會改問備援 DNS（1.1.1.1、8.8.8.8），"
+                + "避免網路卡住。查詢紀錄不外傳、不保存到外部。\n\n"
                 + "限制先講清：\n"
                 + "・YouTube、Facebook 這類廣告和內容用同一個網域的，擋不乾淨。\n"
                 + "・Android 同時間只能開一個 VPN，開這個就不能同時用其他 VPN。\n"
@@ -209,7 +210,7 @@ public class MainActivity extends Activity {
     }
 
     private TextView subtitle() {
-        String s = "AdBarrier v1.0 (Changelog) (授權)";
+        String s = "AdBarrier v1.1 (Changelog) (授權)";
         SpannableString ss = new SpannableString(s);
         int c1 = s.indexOf("(Changelog)");
         int c2 = s.indexOf("(授權)");
@@ -229,7 +230,10 @@ public class MainActivity extends Activity {
     private void showChangelog() {
         new AlertDialog.Builder(this)
                 .setTitle("改版履歷")
-                .setMessage("v1.0\n"
+                .setMessage("v1.1\n"
+                        + "・修正偶爾擋住正常網路\n"
+                        + "\n"
+                        + "v1.0\n"
                         + "・本機 VPN 擋廣告與追蹤網域，不上傳查詢紀錄\n"
                         + "・可加白名單與自訂封鎖網域\n"
                         + "・顯示今日擋下次數與最近擋下的網域\n"

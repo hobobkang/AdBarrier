@@ -93,6 +93,42 @@ public final class Dns {
         return out.toByteArray();
     }
 
+    /**
+     * SERVFAIL response for when every upstream failed. Answering (instead of
+     * dropping the query) lets the system resolver fail fast and retry on its
+     * own schedule, instead of waiting out its full timeout and piling up
+     * duplicate queries that saturate the forwarding pool.
+     */
+    public static byte[] buildServfailResponse(byte[] query, int len, Query q) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(64);
+        out.write((q.id >> 8) & 0xff); out.write(q.id & 0xff);
+        int flags = 0x8000                    // QR
+                | (q.flags & 0x7800)          // opcode
+                | (q.flags & 0x0100)          // RD copied
+                | 0x0080                      // RA
+                | 0x0002;                     // RCODE = SERVFAIL
+        out.write((flags >> 8) & 0xff); out.write(flags & 0xff);
+        write16(out, 1);                      // QDCOUNT
+        write16(out, 0);                      // ANCOUNT
+        write16(out, 0);                      // NSCOUNT
+        write16(out, 0);                      // ARCOUNT
+        out.write(query, 12, q.questionEnd - 12);
+        return out.toByteArray();
+    }
+
+    /** RCODE of a DNS message (low 4 bits of flags), or -1 if too short. */
+    public static int rcode(byte[] p, int len) {
+        if (p == null || len < 12) return -1;
+        return u16(p, 2) & 0x000f;
+    }
+
+    /** True if {@code p} looks like a response to query {@code id}. */
+    public static boolean isResponseTo(byte[] p, int len, int id) {
+        if (p == null || len < 12) return false;
+        if (u16(p, 0) != id) return false;
+        return (u16(p, 2) & 0x8000) != 0;     // QR=1
+    }
+
     static int u16(byte[] p, int off) {
         return ((p[off] & 0xff) << 8) | (p[off + 1] & 0xff);
     }
