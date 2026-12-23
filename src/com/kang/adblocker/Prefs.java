@@ -126,8 +126,10 @@ public final class Prefs {
         return new HashSet<String>(sp(c).getStringSet("excludedApps", new HashSet<String>()));
     }
 
-    public static void saveExcludedApps(Context c, Set<String> s) {
-        sp(c).edit().putStringSet("excludedApps", new HashSet<String>(s)).apply();
+    public static boolean saveExcludedApps(Context c, Set<String> s) {
+        // commit(), not apply(): the choice must be on disk before the user
+        // leaves the picker, even if the process is killed right after.
+        return sp(c).edit().putStringSet("excludedApps", new HashSet<String>(s)).commit();
     }
 
     // Pause: epoch millis until which blocking is paused (0 = not paused).
@@ -169,6 +171,69 @@ public final class Prefs {
 
     public static void setMaliciousEnabled(Context c, boolean enabled) {
         sp(c).edit().putBoolean("maliciousEnabled", enabled).apply();
+    }
+
+    // Update check: query GitHub for the latest release version only.
+    // No query records or exclusion list are ever sent.
+    public static boolean updateCheckEnabled(Context c) {
+        return sp(c).getBoolean("updateCheckEnabled", true);
+    }
+    public static void setUpdateCheckEnabled(Context c, boolean enabled) {
+        sp(c).edit().putBoolean("updateCheckEnabled", enabled).apply();
+    }
+    public static long lastUpdateCheckAt(Context c) {
+        return sp(c).getLong("lastUpdateCheckAt", 0);
+    }
+    public static void setLastUpdateCheckAt(Context c, long at) {
+        sp(c).edit().putLong("lastUpdateCheckAt", at).apply();
+    }
+    public static void saveKnownRelease(Context c, String version, int code,
+            String url, String notes, long size, String sha256) {
+        sp(c).edit().putString("knownVersion", version)
+                .putInt("knownVersionCode", code)
+                .putString("knownUrl", url)
+                .putString("knownNotes", notes)
+                .putLong("knownSize", size)
+                .putString("knownSha256", sha256).apply();
+    }
+    public static UpdateCheck.Release knownRelease(Context c) {
+        UpdateCheck.Release r = new UpdateCheck.Release();
+        r.version = sp(c).getString("knownVersion", "");
+        r.versionCode = sp(c).getInt("knownVersionCode", 0);
+        r.downloadUrl = sp(c).getString("knownUrl", "");
+        r.notes = sp(c).getString("knownNotes", "");
+        r.assetSize = sp(c).getLong("knownSize", 0);
+        r.sha256 = sp(c).getString("knownSha256", "");
+        return r;
+    }
+    /** Version the user was already prompted about (prompt once per version). */
+    public static String notifiedVersion(Context c) {
+        return sp(c).getString("notifiedVersion", "");
+    }
+    public static void setNotifiedVersion(Context c, String v) {
+        sp(c).edit().putString("notifiedVersion", v).apply();
+    }
+
+    /** Pending update download, persisted so completion still installs
+     *  after the activity/process is recreated. */
+    public static void savePendingDownload(Context c, long id, long size, String sha256) {
+        sp(c).edit().putLong("pendingDownloadId", id)
+                .putLong("pendingDownloadSize", size)
+                .putString("pendingDownloadSha256", sha256 == null ? "" : sha256)
+                .commit();
+    }
+    public static long pendingDownloadId(Context c) {
+        return sp(c).getLong("pendingDownloadId", -1);
+    }
+    public static long pendingDownloadSize(Context c) {
+        return sp(c).getLong("pendingDownloadSize", 0);
+    }
+    public static String pendingDownloadSha256(Context c) {
+        return sp(c).getString("pendingDownloadSha256", "");
+    }
+    public static void clearPendingDownload(Context c) {
+        sp(c).edit().remove("pendingDownloadId").remove("pendingDownloadSize")
+                .remove("pendingDownloadSha256").commit();
     }
 
     public static void setRunning(Context c, boolean running) {

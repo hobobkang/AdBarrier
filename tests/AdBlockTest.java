@@ -3,6 +3,7 @@ import com.kang.adblocker.Dns;
 import com.kang.adblocker.ForwardPolicy;
 import com.kang.adblocker.IpUdp;
 import com.kang.adblocker.Prefs;
+import com.kang.adblocker.UpdateCheck;
 
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
@@ -238,6 +239,51 @@ public class AdBlockTest {
         ok(ForwardPolicy.POOL_CORE == ForwardPolicy.POOL_MAX, "pool core==max");
         ok(ForwardPolicy.POOL_MAX == 32, "pool max 32");
         testPoolSaturation();
+
+
+        // --- v1.2 update check: parse + compare (local ahead must not prompt) ---
+        StringBuilder digest = new StringBuilder();
+        for (int i = 0; i < 64; i++) digest.append('a');
+        String json = "{\"tag_name\":\"v1.2\",\"body\":\"notes\\nversionCode: 12\","
+                + "\"assets\":[{\"name\":\"AdBarrier-v1.2.apk\",\"size\":812455,"
+                + "\"digest\":\"sha256:" + digest + "\","
+                + "\"browser_download_url\":\"https://github.com/hobobkang/AdBarrier/releases/download/v1.2/AdBarrier-v1.2.apk\"}]}";
+        UpdateCheck.Release rel = UpdateCheck.parseLatest(json);
+        ok(rel != null && "1.2".equals(rel.version) && rel.versionCode == 12
+                && rel.assetSize == 812455 && rel.sha256.length() == 64
+                && rel.downloadUrl.endsWith(".apk"), "update parse");
+        ok(UpdateCheck.isNewer(rel, "1.1", 9), "1.2 newer than 1.1");
+        ok(!UpdateCheck.isNewer(rel, "1.2", 12), "same build not newer");
+        UpdateCheck.Release sameName = UpdateCheck.parseLatest(
+                "{\"tag_name\":\"v1.1\",\"body\":\"versionCode: 9\"}");
+        ok(!UpdateCheck.isNewer(sameName, "1.1", 11), "local vc11 ahead of gh vc9");
+        ok(UpdateCheck.isNewer(sameName, "1.1", 8), "same name higher vc newer");
+        ok(UpdateCheck.parseLatest("{\"tag_name\":\"v9.9\",\"assets\":[{\"name\":\"x.apk\","
+                + "\"browser_download_url\":\"https://evil.example/x.apk\"}]}")
+                .downloadUrl.equals(UpdateCheck.RELEASES_PAGE), "foreign download rejected");
+        ok(UpdateCheck.shouldCheck(0, 1000) && !UpdateCheck.shouldCheck(1000, 2000),
+                "daily gate");
+
+
+        // Multi-asset: size/digest must pair with the APK asset, not the first.
+        String multi = "{\"tag_name\":\"v1.3\",\"body\":\"x\",\"assets\":["
+                + "{\"name\":\"checksum.txt\",\"size\":111,"
+                + "\"browser_download_url\":\"https://github.com/hobobkang/AdBarrier/releases/download/v1.3/checksum.txt\"},"
+                + "{\"name\":\"AdBarrier-v1.3.apk\",\"size\":222,"
+                + "\"digest\":\"sha256:" + digest + "\","
+                + "\"browser_download_url\":\"https://github.com/hobobkang/AdBarrier/releases/download/v1.3/AdBarrier-v1.3.apk\"}]}";
+        UpdateCheck.Release m = UpdateCheck.parseLatest(multi);
+        ok(m.assetSize == 222 && m.sha256.length() == 64
+                && m.downloadUrl.endsWith("AdBarrier-v1.3.apk"), "multi-asset pairing");
+        ok(!UpdateCheck.isOfficialApkUrl(
+                "https://github.com/hobobkang/AdBarrier/../../evil/x/releases/download/v1/x.apk"),
+                "traversal rejected");
+        ok(!UpdateCheck.isOfficialApkUrl(
+                "https://github.com/hobobkang/AdBarrier/releases/download/v1.3/x.apk?y=1"),
+                "query rejected");
+        ok(UpdateCheck.isOfficialApkUrl(
+                "https://github.com/hobobkang/AdBarrier/releases/download/v1.3/AdBarrier-v1.3.apk"),
+                "official url accepted");
 
         System.out.println("AdBlockTest OK (" + checks + " checks), builtin=" + rules.builtinCount()
                 + ", malicious=" + BlockRules.maliciousCount());

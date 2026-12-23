@@ -2,6 +2,12 @@ package com.kang.adblocker;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.IntentFilter;
+import android.database.Cursor;
+import android.net.Uri;
 import android.content.Intent;
 import android.graphics.Color;
 import android.net.VpnService;
@@ -38,6 +44,12 @@ public class MainActivity extends Activity {
     private Button excludeBtn;
     private Button bootBtn;
     private Button malBtn;
+    private Button updateBtn;
+    private Button updateAutoBtn;
+    private boolean updateCheckRunning = false;
+    private BroadcastReceiver downloadReceiver;
+    private final java.util.Set<Long> verifyInFlight =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<Long>());
     private LinearLayout diagBox;
     private Button diagToggleBtn;
     private String diagSignature = "";
@@ -94,7 +106,8 @@ public class MainActivity extends Activity {
 
         root.addView(section("排除的 App"));
         root.addView(text("勾選的 App 不進廣告結界。銀行、支付這類 App 可以排除，"
-                + "避免擋廣告影響登入或付款。清單只存在這支手機。", 14, false));
+                + "避免擋廣告影響登入或付款。排除清單需要讀取已安裝 App 名稱，"
+                + "只在本機顯示與儲存、不上傳。", 14, false));
         excludeBtn = smallButton("");
         excludeBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -132,6 +145,31 @@ public class MainActivity extends Activity {
         root.addView(malBtn);
         root.addView(text("擋下詐騙、釣魚與惡意網站（清單節錄自內政部警政署 165 涉詐網站資料，"
                 + "政府資料開放授權）。誤擋時把網域加進白名單即可解除。", 14, false));
+
+        root.addView(section("軟體更新"));
+        updateBtn = smallButton("");
+        updateBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                UpdateCheck.Release known = Prefs.knownRelease(MainActivity.this);
+                if (UpdateCheck.isNewer(known, currentVersionName(), currentVersionCode())) {
+                    showUpdateDialog(known);
+                } else {
+                    checkForUpdate(true);
+                }
+            }
+        });
+        root.addView(updateBtn);
+        updateAutoBtn = smallButton("");
+        updateAutoBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                Prefs.setUpdateCheckEnabled(MainActivity.this,
+                        !Prefs.updateCheckEnabled(MainActivity.this));
+                refresh();
+            }
+        });
+        root.addView(updateAutoBtn);
+        root.addView(text("有新版時會通知你，先看更新內容再決定要不要更新，不會自動安裝。"
+                + "檢查更新只連 GitHub 查最新版本，不傳查詢紀錄或排除清單。", 14, false));
 
         statsView = text("", 16, false);
         statsView.setPadding(0, dp(12), 0, dp(2));
@@ -206,11 +244,13 @@ public class MainActivity extends Activity {
         root.addView(help);
 
         setContentView(scroll);
+        registerDownloadReceiver();
         refresh();
+        maybeAutoCheckUpdate();
     }
 
     private TextView subtitle() {
-        String s = "AdBarrier v1.1 (Changelog) (授權)";
+        String s = "AdBarrier v1.2 (Changelog) (授權)";
         SpannableString ss = new SpannableString(s);
         int c1 = s.indexOf("(Changelog)");
         int c2 = s.indexOf("(授權)");
@@ -230,7 +270,12 @@ public class MainActivity extends Activity {
     private void showChangelog() {
         new AlertDialog.Builder(this)
                 .setTitle("改版履歷")
-                .setMessage("v1.1\n"
+                .setMessage("v1.2\n"
+                        + "・排除清單可選全部 App，已選的排最前\n"
+                        + "・排除清單開啟更快，選完按完成即可\n"
+                        + "・有新版會通知，可選擇更新\n"
+                        + "\n"
+                        + "v1.1\n"
                         + "・修正偶爾擋住正常網路\n"
                         + "\n"
                         + "v1.0\n"
@@ -402,6 +447,11 @@ public class MainActivity extends Activity {
         bootBtn.setText("開機自動開啟結界：" + (bootOn ? "開" : "關")
                 + (bootOn && !vpnAuthorized ? "（尚未授權 VPN，請先開啟一次結界）" : ""));
         malBtn.setText("封鎖詐騙與惡意網站：" + (Prefs.maliciousEnabled(this) ? "開" : "關"));
+        UpdateCheck.Release known = Prefs.knownRelease(this);
+        updateBtn.setText(UpdateCheck.isNewer(known, currentVersionName(), currentVersionCode())
+                ? "有新版 v" + known.version + "，查看更新"
+                : "檢查更新（目前 v" + currentVersionName() + "）");
+        updateAutoBtn.setText("自動檢查更新：" + (Prefs.updateCheckEnabled(this) ? "開" : "關"));
         statsView.setText("今日擋下 " + Prefs.todayCount(this) + " 次（其中惡意網站 "
                 + Prefs.todayMaliciousCount(this) + " 次）　累計 " + Prefs.totalCount(this) + " 次");
         List<String> recent = Prefs.recent(this);
@@ -471,6 +521,286 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+
+    /** Prompt-once key: same version name with a higher versionCode
+     *  (same-name fix release) must prompt again. */
+    private static String notifyKey(UpdateCheck.Release rel) {
+        return rel.versionCode > 0 ? rel.version + "+" + rel.versionCode : rel.version;
+    }
+
+    private String currentVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) { return "1.2"; }
+    }
+
+    private int currentVersionCode() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+        } catch (Exception e) { return 0; }
+    }
+
+    /** Automatic check: at most once a day, silent on failure, and the
+     *  prompt dialog shows at most once per new version. The settings
+     *  button keeps showing the new version afterwards. */
+    private void maybeAutoCheckUpdate() {
+        if (!Prefs.updateCheckEnabled(this)) return;
+        if (!UpdateCheck.shouldCheck(Prefs.lastUpdateCheckAt(this),
+                System.currentTimeMillis())) {
+            UpdateCheck.Release known = Prefs.knownRelease(this);
+            if (UpdateCheck.isNewer(known, currentVersionName(), currentVersionCode())
+                    && !notifyKey(known).equals(Prefs.notifiedVersion(this))) {
+                showUpdateDialog(known);
+            }
+            return;
+        }
+        checkForUpdate(false);
+    }
+
+    private void checkForUpdate(final boolean manual) {
+        if (updateCheckRunning) return;
+        updateCheckRunning = true;
+        Prefs.setLastUpdateCheckAt(this, System.currentTimeMillis());
+        if (manual) Toast.makeText(this, "檢查更新中…", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                java.net.HttpURLConnection conn = null;
+                try {
+                    conn = (java.net.HttpURLConnection) new java.net.URL(
+                            UpdateCheck.LATEST_RELEASE_API).openConnection();
+                    conn.setConnectTimeout(5000);
+                    conn.setReadTimeout(5000);
+                    conn.setRequestProperty("Accept", "application/vnd.github+json");
+                    conn.setRequestProperty("User-Agent", "AdBarrier");
+                    if (conn.getResponseCode() != 200) throw new java.io.IOException("http");
+                    StringBuilder sb = new StringBuilder();
+                    java.io.BufferedReader br = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"));
+                    char[] buf = new char[4096];
+                    int n;
+                    while ((n = br.read(buf)) > 0) sb.append(buf, 0, n);
+                    br.close();
+                    final UpdateCheck.Release rel = UpdateCheck.parseLatest(sb.toString());
+                    if (rel == null) throw new java.io.IOException("parse");
+                    Prefs.saveKnownRelease(MainActivity.this, rel.version, rel.versionCode,
+                            rel.downloadUrl, rel.notes, rel.assetSize, rel.sha256);
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (isFinishing() || isDestroyed()) return;
+                            refresh();
+                            boolean newer = UpdateCheck.isNewer(rel,
+                                    currentVersionName(), currentVersionCode());
+                            if (newer && (manual
+                                    || !notifyKey(rel).equals(Prefs.notifiedVersion(MainActivity.this)))) {
+                                showUpdateDialog(rel);
+                            } else if (manual) {
+                                Toast.makeText(MainActivity.this,
+                                        "已是最新版 v" + currentVersionName(),
+                                        Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    });
+                } catch (Exception e) {
+                    if (manual) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                if (isFinishing() || isDestroyed()) return;
+                                Toast.makeText(MainActivity.this,
+                                        "檢查更新失敗，請確認網路後再試",
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
+                    // Automatic check failure stays silent.
+                } finally {
+                    if (conn != null) conn.disconnect();
+                    updateCheckRunning = false;
+                }
+            }
+        }).start();
+    }
+
+    /** Show the new version's changelog first; the user chooses
+     *  下載更新 or 稍後. Nothing downloads or installs by itself. */
+    private void showUpdateDialog(final UpdateCheck.Release rel) {
+        String notes = rel.notes == null ? "" : rel.notes.trim();
+        if (notes.isEmpty()) notes = "此版更新內容請見下載頁。";
+        new AlertDialog.Builder(this)
+                .setTitle("有新版 v" + rel.version)
+                .setMessage(notes + "\n\n要現在下載更新嗎？下載後會交給系統安裝程式，"
+                        + "由你確認才安裝。選稍後就維持目前版本，之後可在設定裡再檢查。")
+                .setPositiveButton("下載更新", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        downloadUpdate(rel);
+                    }
+                })
+                .setNegativeButton("稍後", null)
+                .show();
+        Prefs.setNotifiedVersion(this, notifyKey(rel));
+    }
+
+    private void downloadUpdate(UpdateCheck.Release rel) {
+        String url = rel.downloadUrl == null ? "" : rel.downloadUrl;
+        if (!UpdateCheck.isOfficialApkUrl(url)) {
+            // No direct APK asset: open the official releases page instead.
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse(UpdateCheck.RELEASES_PAGE)));
+            } catch (Exception ignored) {}
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26
+                && !getPackageManager().canRequestPackageInstalls()) {
+            Toast.makeText(this, "請先允許廣告結界安裝更新，再回來按下載更新",
+                    Toast.LENGTH_LONG).show();
+            try {
+                startActivity(new Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception ignored) {}
+            return;
+        }
+        if (Prefs.pendingDownloadId(this) >= 0) {
+            Toast.makeText(this, "更新已在下載中，完成後會跳出安裝",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        if (dm == null) return;
+        DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+        req.setTitle("廣告結界 v" + rel.version);
+        req.setDescription("下載更新中");
+        req.setNotificationVisibility(
+                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+        req.setMimeType("application/vnd.android.package-archive");
+        try {
+            long id = dm.enqueue(req);
+            Prefs.savePendingDownload(this, id, rel.assetSize, rel.sha256);
+            Toast.makeText(this, "下載更新中，完成後會跳出安裝", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "無法開始下載，請到官方下載頁手動更新",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void registerDownloadReceiver() {
+        downloadReceiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) {
+                long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+                if (id < 0 || id != Prefs.pendingDownloadId(MainActivity.this)) return;
+                verifyAndInstall(id);
+            }
+        };
+        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(downloadReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(downloadReceiver, filter);
+        }
+        // Download may have finished while this activity/process was gone.
+        long pending = Prefs.pendingDownloadId(this);
+        if (pending >= 0) verifyAndInstall(pending);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (downloadReceiver != null) {
+            try { unregisterReceiver(downloadReceiver); } catch (Exception ignored) {}
+            downloadReceiver = null;
+        }
+        super.onDestroy();
+    }
+
+    /** Verify size (and SHA-256 when GitHub provided a digest) before
+     *  handing the APK to the system installer. */
+    private void verifyAndInstall(final long downloadId) {
+        if (!verifyInFlight.add(downloadId)) return;
+        final long expectedSize = Prefs.pendingDownloadSize(this);
+        final String expectedSha = Prefs.pendingDownloadSha256(this);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                int status = -1;
+                long size = -1;
+                if (dm != null) {
+                    Cursor c = dm.query(new DownloadManager.Query()
+                            .setFilterById(downloadId));
+                    if (c != null && c.moveToFirst()) {
+                        int si = c.getColumnIndex(DownloadManager.COLUMN_STATUS);
+                        if (si >= 0) status = c.getInt(si);
+                        int zi = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
+                        if (zi >= 0) size = c.getLong(zi);
+                    }
+                    if (c != null) c.close();
+                }
+                if (status == DownloadManager.STATUS_PENDING
+                        || status == DownloadManager.STATUS_RUNNING
+                        || status == DownloadManager.STATUS_PAUSED) {
+                    verifyInFlight.remove(downloadId);
+                    return; // still downloading (or a forged early broadcast)
+                }
+                // Pending is cleared only after the installer is handed the
+                // APK (or the download definitively failed), and only if it
+                // still refers to this download. If the UI is gone, pending
+                // stays so the next open resumes the install prompt.
+                Uri uri = dm == null ? null : dm.getUriForDownloadedFile(downloadId);
+                boolean ok = uri != null && status == DownloadManager.STATUS_SUCCESSFUL;
+                String problem = ok ? "" : "下載未完成";
+                if (ok && expectedSize > 0 && size != expectedSize) {
+                    ok = false; problem = "檔案大小不符";
+                }
+                if (ok && expectedSha != null && !expectedSha.isEmpty()) {
+                    try {
+                        java.security.MessageDigest md =
+                                java.security.MessageDigest.getInstance("SHA-256");
+                        java.io.InputStream in = getContentResolver().openInputStream(uri);
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while (in != null && (n = in.read(buf)) > 0) md.update(buf, 0, n);
+                        if (in != null) in.close();
+                        StringBuilder hex = new StringBuilder();
+                        for (byte b : md.digest()) hex.append(String.format("%02x", b));
+                        if (!hex.toString().equals(expectedSha)) {
+                            ok = false; problem = "檔案驗證不符";
+                        }
+                    } catch (Exception e) {
+                        ok = false; problem = "檔案驗證失敗";
+                    }
+                }
+                final boolean verified = ok;
+                final String msg = problem;
+                final Uri apkUri = uri;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        verifyInFlight.remove(downloadId);
+                        if (isFinishing() || isDestroyed()) return;
+                        if (Prefs.pendingDownloadId(MainActivity.this) == downloadId) {
+                            Prefs.clearPendingDownload(MainActivity.this);
+                        }
+                        if (!verified) {
+                            Toast.makeText(MainActivity.this,
+                                    "更新下載不完整（" + msg + "），已取消安裝，請重新下載",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        Intent install = new Intent(Intent.ACTION_VIEW);
+                        install.setDataAndType(apkUri,
+                                "application/vnd.android.package-archive");
+                        install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        try {
+                            startActivity(install);
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this,
+                                    "無法開啟安裝程式，請到下載通知點開安裝",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        }).start();
     }
 
     @Override
