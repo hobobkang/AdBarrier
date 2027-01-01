@@ -62,9 +62,18 @@ public class AdBlockVpnService extends VpnService {
     public static final long PAUSE_MS = 5 * 60 * 1000L;
     public static volatile boolean running = false;
     public static volatile long pausedUntil = 0;
+    /** Fail-open bypass deadline (0 = filtering normally). */
+    public static volatile long bypassUntil = 0;
+    public static volatile boolean readerAlive = false;
 
     public static boolean isPaused() {
         return running && pausedUntil > System.currentTimeMillis();
+    }
+
+    /** Automatic fail-open: TUN torn down after sustained failure so DNS
+     *  goes straight to the system resolver until the retry time. */
+    public static boolean isBypassed() {
+        return running && bypassUntil > System.currentTimeMillis();
     }
 
     private static final String DNS4 = "10.8.0.1";
@@ -109,14 +118,42 @@ public class AdBlockVpnService extends VpnService {
     // upstream path is wedged; rebuild it instead of leaving the user with
     // dead DNS until they close the app. Throttled to once a minute and
     // single-triggered so a burst of failures queues only one rebuild.
-    private final java.util.concurrent.atomic.AtomicInteger consecutiveFailures =
-            new java.util.concurrent.atomic.AtomicInteger(0);
-    private final java.util.concurrent.atomic.AtomicBoolean autoRestartPending =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
-    private volatile long lastAutoRestart = 0;
+    private final HealthPolicy.Tracker health = new HealthPolicy.Tracker();
+    private volatile Network chosenNetwork;
+    private volatile long lastSuccessAt = 0;
+    private volatile long lastFailureAt = 0;
+    private volatile String lastFailureReason = "";
+    private volatile long lastHealthSave = 0;
+    private String lastHealthText = "";
+    private volatile Network bypassNetwork;
+    private volatile long readerBusySince = 0;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable resumeRunnable = new Runnable() {
         @Override public void run() { expirePause(); }
+    };
+    private final Runnable bypassRunnable = new Runnable() {
+        @Override public void run() { expireBypass(); }
+    };
+    // Watchdog: a dead reader with a live TUN is a black hole (fake DNS
+    // still advertised, nothing reads queries). Check periodically in
+    // case the reader's own death notice was somehow missed.
+    private final Runnable watchdogRunnable = new Runnable() {
+        @Override public void run() {
+            synchronized (lifecycleLock) {
+                if (!running) return;
+                boolean rebuilt = false;
+                if (tun != null && !isPaused() && !isBypassed()
+                        && (reader == null || !reader.isAlive()
+                            || (readerBusySince > 0
+                                && System.currentTimeMillis() - readerBusySince > 10000))) {
+                    // Dead, or alive but stuck handling one packet >10s.
+                    onReaderDiedLocked(generation);
+                    rebuilt = true;   // startVpnLocked already re-armed us
+                }
+                saveHealth(false);
+                if (!rebuilt) handler.postDelayed(this, 30 * 1000L);
+            }
+        }
     };
     // refreshUpstreams throttling (network callbacks fire in bursts).
     private final Object refreshLock = new Object();
@@ -200,6 +237,12 @@ public class AdBlockVpnService extends VpnService {
         synchronized (lifecycleLock) {
             if (ACTION_STOP.equals(action)) {
                 if (running) stopVpnLocked();
+                else {
+                    pausedUntil = 0;
+                    bypassUntil = 0;
+                    Prefs.setPausedUntil(this, 0);
+                    Prefs.setBypassUntil(this, 0);
+                }
                 stopSelf();
                 return START_NOT_STICKY;
             }
@@ -216,6 +259,9 @@ public class AdBlockVpnService extends VpnService {
                 return START_NOT_STICKY;
             }
             if (ACTION_PAUSE.equals(action)) {
+                bypassUntil = 0;
+                Prefs.setBypassUntil(this, 0);
+                handler.removeCallbacks(bypassRunnable);
                 pausedUntil = System.currentTimeMillis() + PAUSE_MS;
                 Prefs.setPausedUntil(this, pausedUntil);
                 // Truly bypass: tear the TUN down so DNS goes straight to the
@@ -231,7 +277,10 @@ public class AdBlockVpnService extends VpnService {
             if (ACTION_RESUME.equals(action)) {
                 pausedUntil = 0;
                 Prefs.setPausedUntil(this, 0);
+                bypassUntil = 0;
+                Prefs.setBypassUntil(this, 0);
                 handler.removeCallbacks(resumeRunnable);
+                handler.removeCallbacks(bypassRunnable);
                 if (tun == null) startVpnLocked();   // rebuild TUN after a real pause
                 if (!running) return START_NOT_STICKY;  // establish failed, already stopped
                 updateNotification();
@@ -241,7 +290,7 @@ public class AdBlockVpnService extends VpnService {
             if (ACTION_RESTART.equals(action)) {
                 // While paused there is no TUN to restart; the new settings
                 // are picked up when the pause expires and the TUN rebuilds.
-                if (!isPaused()) restartVpnLocked();
+                if (!isPaused() && !isBypassed()) restartVpnLocked();
                 return running ? START_STICKY : START_NOT_STICKY;
             }
             if (reloadOnly) {
@@ -268,7 +317,13 @@ public class AdBlockVpnService extends VpnService {
                 return START_STICKY;
             }
             if (ACTION_START.equals(action) || action == null) {
-                if (tun == null && !isPaused()) startVpnLocked();
+                if (ACTION_START.equals(action) && isBypassed()) {
+                    // Explicit user start means filter now, not keep bypass.
+                    bypassUntil = 0;
+                    Prefs.setBypassUntil(this, 0);
+                    handler.removeCallbacks(bypassRunnable);
+                }
+                if (tun == null && !isPaused() && !isBypassed()) startVpnLocked();
                 else if (!running) startVpnLocked();
                 return running ? START_STICKY : START_NOT_STICKY;
             }
@@ -295,8 +350,12 @@ public class AdBlockVpnService extends VpnService {
         // not silently end a pause, and an expired pause must not linger.
         long now = System.currentTimeMillis();
         long stored = Prefs.pausedUntil(this);
-        pausedUntil = Prefs.normalizePausedUntil(stored, now);
+        pausedUntil = Prefs.normalizeUntil(stored, now, PAUSE_MS);
         if (stored != pausedUntil) Prefs.setPausedUntil(this, pausedUntil);
+        long storedBypass = Prefs.bypassUntil(this);
+        bypassUntil = Prefs.normalizeUntil(storedBypass, now,
+                HealthPolicy.BYPASS_MS[HealthPolicy.BYPASS_MS.length - 1]);
+        if (storedBypass != bypassUntil) Prefs.setBypassUntil(this, bypassUntil);
 
         upstreams = detectUpstreams();
         upstreamsAt = now;
@@ -332,9 +391,12 @@ public class AdBlockVpnService extends VpnService {
         }
         registerNetworkCallback();
 
-        if (isPaused()) {
-            // Still paused: no TUN, just the resume timer + honest notice.
+        handler.removeCallbacks(watchdogRunnable);
+        handler.postDelayed(watchdogRunnable, 30 * 1000L);
+        if (isPaused() || isBypassed()) {
+            // Still paused / auto-bypassed: no TUN, just timers + notice.
             scheduleResume();
+            scheduleBypassRetry();
             requestTileUpdate(this);
             return true;
         }
@@ -390,6 +452,7 @@ public class AdBlockVpnService extends VpnService {
             @Override public void run() { readLoop(in, gen); }
         }, "dns-reader");
         reader.start();
+        applyUnderlyingNetworks();
         scheduleResume();
         requestTileUpdate(this);
         return true;
@@ -417,16 +480,77 @@ public class AdBlockVpnService extends VpnService {
         }
     }
 
+    private void scheduleBypassRetry() {
+        handler.removeCallbacks(bypassRunnable);
+        long left = bypassUntil - System.currentTimeMillis();
+        if (left > 0) handler.postDelayed(bypassRunnable, left + 200);
+    }
+
+    private void expireBypass() {
+        synchronized (lifecycleLock) {
+            if (bypassUntil != 0 && bypassUntil <= System.currentTimeMillis()) {
+                bypassUntil = 0;
+                Prefs.setBypassUntil(this, 0);
+                if (running && !isPaused()) {
+                    if (tun == null) startVpnLocked();  // retry filtering
+                    if (running) {
+                        updateNotification();
+                        requestTileUpdate(this);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Fail-open: tear the TUN down so DNS bypasses us entirely, tell the
+     * user plainly, and retry filtering after a backoff. The barrier must
+     * never be the reason the phone has no network. Caller holds lock.
+     */
+    private void enterBypassLocked(String reason) {
+        if (!running || isPaused() || isBypassed()) return;
+        long ms = health.nextBypassMs();
+        bypassNetwork = chosenNetwork;
+        teardownTunLocked();
+        bypassUntil = System.currentTimeMillis() + ms;
+        Prefs.setBypassUntil(this, bypassUntil);
+        String time = new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date());
+        Prefs.addBypassEvent(this, time + "  " + reason + "，自動放行 "
+                + (ms / 1000) + " 秒");
+        scheduleBypassRetry();
+        saveHealth(true);
+        updateNotification();
+        requestTileUpdate(this);
+    }
+
+    /** Reader died while its TUN should be alive: rebuild a few times,
+     *  then fail-open instead of looping. Caller holds lock. */
+    private void onReaderDiedLocked(int gen) {
+        if (!running || isPaused() || isBypassed() || tun == null) return;
+        if (gen != generation) return;
+        lastFailureAt = System.currentTimeMillis();
+        lastFailureReason = "讀取執行緒停止";
+        if (health.onReaderDeath(System.currentTimeMillis())
+                == HealthPolicy.ACTION_BYPASS) {
+            enterBypassLocked("讀取異常反覆發生");
+        } else {
+            restartVpnLocked();
+        }
+        saveHealth(true);
+    }
+
     /** Close TUN + pool but keep the service (and foreground notification)
      *  alive. Used by pause (real bypass) and restart. Caller holds lock. */
     private void teardownTunLocked() {
         generation++;            // stale readers/forwards stop touching state
         stopFlag = true;
+        readerAlive = false;
+        readerBusySince = 0;
+        health.resetStreak();    // pre-teardown failures must not re-trigger
         flushStats();
         if (pool != null) { pool.shutdownNow(); pool = null; }
         ParcelFileDescriptor pfd = tun;
         tun = null;
-        FileInputStream in = tunIn;
         tunIn = null;
         // Close the PFD (and input stream) OUTSIDE writeLock first: a
         // writeTun caller may be blocked inside tunOut.write() holding
@@ -443,17 +567,13 @@ public class AdBlockVpnService extends VpnService {
         // pre-existing lock holder can still be inside write(), and it
         // is writing to this same (now closing) descriptor, never to a
         // future generation's stream.
+        // Close only the PFD: tunIn/tunOut wrap the same fd, and closing
+        // the streams too risks closing a reused fd number.
         if (pfd != null) {
             try { pfd.close(); } catch (IOException ignored) {}
         }
-        if (in != null) {
-            try { in.close(); } catch (IOException ignored) {}
-        }
         synchronized (writeLock) {
-            if (tunOut != null) {
-                try { tunOut.close(); } catch (IOException ignored) {}
-                tunOut = null;
-            }
+            tunOut = null;
         }
         reader = null;
     }
@@ -471,31 +591,64 @@ public class AdBlockVpnService extends VpnService {
      *  queries are never sent to Cloudflare/Google. Re-run on network
      *  changes and periodically, because the servers captured at start stop
      *  answering after a network switch. */
+    /** Pick the one underlying network whose DNS we forward to and whose
+     *  route our sockets use. Mixing several networks' DNS (old home
+     *  gateway + new Wi-Fi + cellular) sent queries to servers that do
+     *  not answer on the current network. */
+    private Network chooseUnderlyingNetwork(ConnectivityManager cm) {
+        Network best = null;
+        int bestScore = -1;
+        try {
+            Network active = cm.getActiveNetwork();
+            for (Network n : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                if (caps == null) continue;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                boolean wifiEth = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+                int score = HealthPolicy.networkScore(
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                        wifiEth,
+                        !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                        n.equals(active));
+                if (score > bestScore) { bestScore = score; best = n; }
+            }
+        } catch (Exception ignored) {}
+        return bestScore < 0 ? null : best;
+    }
+
     private List<InetAddress> detectUpstreams() {
         List<InetAddress> list = new ArrayList<InetAddress>();
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
             if (cm != null) {
-                Network active = cm.getActiveNetwork();
-                // Active network first (when it is not our own VPN), then the rest.
-                List<Network> nets = new ArrayList<Network>();
-                if (active != null) nets.add(active);
-                for (Network n : cm.getAllNetworks()) if (!n.equals(active)) nets.add(n);
-                for (Network n : nets) {
-                    NetworkCapabilities caps = cm.getNetworkCapabilities(n);
-                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
-                    LinkProperties lp = cm.getLinkProperties(n);
-                    if (lp == null) continue;
-                    for (InetAddress a : lp.getDnsServers()) {
-                        String h = a.getHostAddress();
-                        if (h != null && !h.equals(DNS4) && !h.startsWith("fd00:1:")
-                                && !list.contains(a)) list.add(a);
+                Network chosen = chooseUnderlyingNetwork(cm);
+                chosenNetwork = chosen;
+                if (chosen != null) {
+                    LinkProperties lp = cm.getLinkProperties(chosen);
+                    if (lp != null) {
+                        for (InetAddress a : lp.getDnsServers()) {
+                            String h = a.getHostAddress();
+                            if (h != null && !h.equals(DNS4) && !h.startsWith("fd00:1:")
+                                    && !list.contains(a)) list.add(a);
+                        }
                     }
-                    if (!list.isEmpty() && n.equals(active)) break;
                 }
             }
         } catch (Exception ignored) {}
         return list;
+    }
+
+    /** Tell the system which physical network sits under the VPN, so a
+     *  Wi-Fi/mobile switch re-routes instead of leaving the VPN bound to
+     *  the old network. Null lets the system choose. */
+    private void applyUnderlyingNetworks() {
+        if (tun == null) return;
+        try {
+            Network n = chosenNetwork;
+            setUnderlyingNetworks(n != null ? new Network[]{n} : null);
+        } catch (Exception ignored) {}
     }
 
     /** Synchronized + throttled: network callbacks arrive in bursts, and
@@ -513,10 +666,49 @@ public class AdBlockVpnService extends VpnService {
                 return;
             }
             lastRefreshAttempt = now;
+            Network before = chosenNetwork;
             List<InetAddress> fresh = detectUpstreams();
-            if (!fresh.isEmpty()) {
+            // A different underlying network replaces the old DNS even if
+            // its list is momentarily empty (fallbacks serve meanwhile);
+            // keeping the old network's DNS is what wedged queries after
+            // a switch. Same network + empty list is a transient
+            // LinkProperties gap: keep what we have.
+            if (!fresh.isEmpty() || !java.util.Objects.equals(before, chosenNetwork)) {
                 upstreams = fresh;
                 upstreamsAt = System.currentTimeMillis();
+            }
+            applyUnderlyingNetworks();
+            saveHealth(false);
+            if (isBypassed() && chosenNetwork != null
+                    && !chosenNetwork.equals(bypassNetwork)) {
+                try {
+                    ConnectivityManager cm2 = (ConnectivityManager)
+                            getSystemService(CONNECTIVITY_SERVICE);
+                    NetworkCapabilities caps = cm2 != null
+                            ? cm2.getNetworkCapabilities(chosenNetwork) : null;
+                    if (caps != null && caps.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                        // Moved to a working network during bypass: retry
+                        // filtering now instead of waiting out the backoff.
+                        handler.post(new Runnable() {
+                            @Override public void run() {
+                                synchronized (lifecycleLock) {
+                                    if (isBypassed()) {
+                                        bypassUntil = 0;
+                                        Prefs.setBypassUntil(
+                                                AdBlockVpnService.this, 0);
+                                        handler.removeCallbacks(bypassRunnable);
+                                        if (running && !isPaused() && tun == null) {
+                                            startVpnLocked();
+                                            updateNotification();
+                                            requestTileUpdate(AdBlockVpnService.this);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                } catch (Exception ignored) {}
             }
         }
     }
@@ -531,6 +723,12 @@ public class AdBlockVpnService extends VpnService {
                 @Override public void onAvailable(Network n) { refreshUpstreams(); }
                 @Override public void onLost(Network n) { refreshUpstreams(); }
                 @Override public void onLinkPropertiesChanged(Network n, LinkProperties lp) {
+                    refreshUpstreams();
+                }
+                @Override public void onCapabilitiesChanged(Network n,
+                        NetworkCapabilities caps) {
+                    // Validation state changed (e.g. login page passed):
+                    // the best underlying network may have changed.
                     refreshUpstreams();
                 }
             };
@@ -554,21 +752,41 @@ public class AdBlockVpnService extends VpnService {
     }
 
     private void readLoop(FileInputStream in, int gen) {
+        readerAlive = true;
         byte[] buf = new byte[32767];
-        while (!stopFlag && gen == generation) {
-            int len;
-            try {
-                len = in.read(buf);
-            } catch (IOException e) {
-                break;
+        try {
+            while (!stopFlag && gen == generation) {
+                int len;
+                try {
+                    len = in.read(buf);
+                } catch (IOException e) {
+                    break;
+                }
+                if (len <= 0) {
+                    if (stopFlag || gen != generation) break;
+                    continue;
+                }
+                byte[] packet = new byte[len];
+                System.arraycopy(buf, 0, packet, 0, len);
+                readerBusySince = System.currentTimeMillis();
+                try { handle(packet, len, gen); }
+                finally { readerBusySince = 0; }
             }
-            if (len <= 0) {
-                if (stopFlag || gen != generation) break;
-                continue;
+        } finally {
+            if (gen == generation) readerAlive = false;
+            // Died while this TUN should still be alive (not a teardown we
+            // initiated, which bumps generation first): a live TUN with a
+            // dead reader is a DNS black hole, so rebuild / fail-open.
+            if (gen == generation && running && !stopFlag) {
+                final int deadGen = gen;
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        synchronized (lifecycleLock) {
+                            onReaderDiedLocked(deadGen);
+                        }
+                    }
+                });
             }
-            byte[] packet = new byte[len];
-            System.arraycopy(buf, 0, packet, 0, len);
-            handle(packet, len, gen);
         }
     }
 
@@ -610,6 +828,12 @@ public class AdBlockVpnService extends VpnService {
         try {
             socket = new DatagramSocket();
             protect(socket);       // bypass our own VPN
+            Network n = chosenNetwork;
+            if (n != null) {
+                // Send via the chosen underlying network, not whatever
+                // route a stale default would pick after a switch.
+                try { n.bindSocket(socket); } catch (Exception ignored) {}
+            }
             socket.setSoTimeout(50);
             socket.connect(upstream, 53);
             socket.send(new DatagramPacket(payload, payloadLen));
@@ -701,7 +925,9 @@ public class AdBlockVpnService extends VpnService {
                             isFallback.remove(socket);
                             continue;
                         }
-                        consecutiveFailures.set(0);
+                        if (gen == generation) health.onSuccess();
+                        lastSuccessAt = System.currentTimeMillis();
+                        saveHealth(false);
                         writeTun(IpUdp.buildReply(req, buf, resp.getLength()), gen);
                         return;
                     } catch (java.net.SocketTimeoutException e) {
@@ -727,21 +953,28 @@ public class AdBlockVpnService extends VpnService {
         // Every upstream failed: they may be stale (network switch the
         // callback missed), so re-detect before the resolver retries.
         refreshUpstreams();
-        if (consecutiveFailures.incrementAndGet() >= 8
-                && System.currentTimeMillis() - lastAutoRestart > 60 * 1000L
-                && running && !isPaused()
-                && autoRestartPending.compareAndSet(false, true)) {
-            lastAutoRestart = System.currentTimeMillis();
-            consecutiveFailures.set(0);
+        lastFailureAt = System.currentTimeMillis();
+        lastFailureReason = heldFailure != null ? "上游 DNS 回錯誤" : "上游 DNS 沒回應";
+        saveHealth(false);
+        if (heldFailure != null) {
+            // Upstream answered with an error code: the path works, this
+            // is not wedge evidence and must not trigger bypass.
+            health.onSuccess();
+        } else if (chosenNetwork == null) {
+            // No underlying network at all: fail-open has nowhere to go;
+            // wait for a network instead of flapping TUN + notifications.
+            health.resetStreak();
+        } else if (health.onFailure(System.currentTimeMillis())
+                && running && !isPaused()) {
+            // Sustained total failure with zero successes: fail-open.
+            // Rebuilding the same wedged path (the old behaviour) left
+            // the user offline until they closed the app by hand.
             final int failedGen = gen;
             handler.post(new Runnable() {
                 @Override public void run() {
-                    autoRestartPending.set(false);
                     synchronized (lifecycleLock) {
-                        // Only rebuild the same TUN generation that failed;
-                        // a pause/restart in between makes this stale.
                         if (running && !isPaused() && failedGen == generation) {
-                            restartVpnLocked();
+                            enterBypassLocked("網路查詢持續失敗");
                         }
                     }
                 }
@@ -802,16 +1035,22 @@ public class AdBlockVpnService extends VpnService {
     private void stopVpnLocked() {
         unregisterNetworkCallback();
         handler.removeCallbacks(resumeRunnable);
+        handler.removeCallbacks(bypassRunnable);
+        handler.removeCallbacks(watchdogRunnable);
         teardownTunLocked();
         running = false;
+        readerAlive = false;
         pausedUntil = 0;
+        bypassUntil = 0;
         Prefs.setPausedUntil(this, 0);
+        Prefs.setBypassUntil(this, 0);
         Prefs.setRunning(this, false);
         if (stateLoaded) {
             synchronized (diagRecent) {
                 Prefs.saveDiagRecent(this, new ArrayList<String>(diagRecent));
             }
         }
+        saveHealth(true);
         stopForeground(true);
         requestTileUpdate(this);
     }
@@ -834,6 +1073,46 @@ public class AdBlockVpnService extends VpnService {
             if (running) stopVpnLocked();
         }
         super.onDestroy();
+    }
+
+    /** Persist a plain diagnostics snapshot (local only). Throttled unless
+     *  forced, since forwarding threads call this often. */
+    private void saveHealth(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && now - lastHealthSave < 5000) return;
+        lastHealthSave = now;
+        SimpleDateFormat fmt = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US);
+        StringBuilder sb = new StringBuilder();
+        sb.append("目前上游 DNS：");
+        List<InetAddress> ups = upstreams;
+        if (ups == null || ups.isEmpty()) sb.append("（無，改問備援）");
+        else {
+            for (int i = 0; i < ups.size(); i++) {
+                if (i > 0) sb.append("、");
+                sb.append(ups.get(i).getHostAddress());
+            }
+        }
+        sb.append("\n讀取執行緒：").append(readerAlive ? "運作中" : "未運作");
+        sb.append("\n最後成功：").append(lastSuccessAt > 0
+                ? fmt.format(new Date(lastSuccessAt)) : "（尚無）");
+        sb.append("\n最後失敗：").append(lastFailureAt > 0
+                ? fmt.format(new Date(lastFailureAt)) + "（" + lastFailureReason + "）"
+                : "（尚無）");
+        if (isBypassed()) {
+            sb.append("\n自動放行中，約 ")
+              .append(Prefs.pauseMinutesLeft(bypassUntil, now))
+              .append(" 分鐘後自動恢復擋廣告");
+        }
+        List<String> log = Prefs.bypassLog(this);
+        if (!log.isEmpty()) {
+            sb.append("\n自動放行紀錄：");
+            for (String e : log) sb.append("\n・").append(e);
+        }
+        String text = sb.toString();
+        if (!text.equals(lastHealthText)) {
+            lastHealthText = text;
+            Prefs.saveHealth(this, text);
+        }
     }
 
     private void startForegroundCompat() {
@@ -865,8 +1144,9 @@ public class AdBlockVpnService extends VpnService {
         PendingIntent stopPi = PendingIntent.getService(this, 1, stop,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         boolean paused = isPaused();
+        boolean bypassed = isBypassed();
         Intent pause = new Intent(this, AdBlockVpnService.class);
-        pause.setAction(paused ? ACTION_RESUME : ACTION_PAUSE);
+        pause.setAction((paused || bypassed) ? ACTION_RESUME : ACTION_PAUSE);
         PendingIntent pausePi = PendingIntent.getService(this, 2, pause,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder nb = Build.VERSION.SDK_INT >= 26
@@ -874,14 +1154,17 @@ public class AdBlockVpnService extends VpnService {
                 : new Notification.Builder(this);
         return nb
                 .setSmallIcon(android.R.drawable.ic_lock_lock)
-                .setContentTitle(paused ? "廣告結界暫停中" : "廣告結界運作中")
-                .setContentText(paused
+                .setContentTitle(bypassed ? "廣告結界自動放行中"
+                        : paused ? "廣告結界暫停中" : "廣告結界運作中")
+                .setContentText(bypassed
+                        ? "網路異常，已自動暫停擋廣告，稍後自動恢復"
+                        : paused
                         ? "約 " + Prefs.pauseMinutesLeft(pausedUntil, System.currentTimeMillis())
                                 + " 分鐘後自動恢復擋廣告"
                         : "只過濾 DNS 查詢；網路 DNS 沒回應時改問備援 DNS（1.1.1.1、8.8.8.8）")
                 .setContentIntent(openPi)
                 .addAction(android.R.drawable.ic_media_pause,
-                        paused ? "立即恢復" : "暫停 5 分鐘", pausePi)
+                        (paused || bypassed) ? "立即恢復" : "暫停 5 分鐘", pausePi)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "關閉", stopPi)
                 .setOngoing(true)
                 .build();

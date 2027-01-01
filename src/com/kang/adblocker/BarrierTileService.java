@@ -53,7 +53,8 @@ public class BarrierTileService extends TileService {
         tile.setState(running ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         tile.setLabel("廣告結界");
         if (Build.VERSION.SDK_INT >= 29) {
-            tile.setSubtitle(paused ? "暫停中" : (running ? "運作中" : "未開啟"));
+            tile.setSubtitle(AdBlockVpnService.isBypassed() ? "自動放行中"
+                    : paused ? "暫停中" : (running ? "運作中" : "未開啟"));
         }
         tile.setIcon(Icon.createWithResource(this, R.drawable.ic_tile));
         tile.updateTile();

@@ -50,6 +50,7 @@ public class MainActivity extends Activity {
     private BroadcastReceiver downloadReceiver;
     private final java.util.Set<Long> verifyInFlight =
             java.util.Collections.synchronizedSet(new java.util.HashSet<Long>());
+    private TextView healthView;
     private LinearLayout diagBox;
     private Button diagToggleBtn;
     private String diagSignature = "";
@@ -93,7 +94,8 @@ public class MainActivity extends Activity {
         pauseBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 Intent i = new Intent(MainActivity.this, AdBlockVpnService.class);
-                i.setAction(AdBlockVpnService.isPaused()
+                i.setAction((AdBlockVpnService.isPaused()
+                        || AdBlockVpnService.isBypassed())
                         ? AdBlockVpnService.ACTION_RESUME
                         : AdBlockVpnService.ACTION_PAUSE);
                 startService(i);
@@ -200,6 +202,8 @@ public class MainActivity extends Activity {
             }
         });
         root.addView(diagToggleBtn);
+        healthView = text("", 14, false);
+        root.addView(healthView);
         diagBox = new LinearLayout(this);
         diagBox.setOrientation(LinearLayout.VERTICAL);
         root.addView(diagBox);
@@ -229,7 +233,9 @@ public class MainActivity extends Activity {
         TextView help = text(
                 "開啟後，手機的 DNS 查詢會先經過這支手機自己檢查：廣告與追蹤網域直接擋下，"
                 + "正常查詢送到你網路原本的 DNS；網路 DNS 沒回應時，會改問備援 DNS（1.1.1.1、8.8.8.8），"
-                + "避免網路卡住。查詢紀錄不外傳、不保存到外部。\n\n"
+                + "避免網路卡住。查詢紀錄不外傳、不保存到外部。\n"
+                + "換網路後若查詢持續失敗，會自動暫停擋廣告放行、通知你，稍後自動恢復，"
+                + "不會讓手機沒網路。\n\n"
                 + "限制先講清：\n"
                 + "・YouTube、Facebook 這類廣告和內容用同一個網域的，擋不乾淨。\n"
                 + "・Android 同時間只能開一個 VPN，開這個就不能同時用其他 VPN。\n"
@@ -250,7 +256,7 @@ public class MainActivity extends Activity {
     }
 
     private TextView subtitle() {
-        String s = "AdBarrier v1.2 (Changelog) (授權)";
+        String s = "AdBarrier v1.3 (Changelog) (授權)";
         SpannableString ss = new SpannableString(s);
         int c1 = s.indexOf("(Changelog)");
         int c2 = s.indexOf("(授權)");
@@ -270,7 +276,10 @@ public class MainActivity extends Activity {
     private void showChangelog() {
         new AlertDialog.Builder(this)
                 .setTitle("改版履歷")
-                .setMessage("v1.2\n"
+                .setMessage("v1.3\n"
+                        + "・修正換網路偶爾不通，異常時自動放行\n"
+                        + "\n"
+                        + "v1.2\n"
                         + "・排除清單可選全部 App，已選的排最前\n"
                         + "・排除清單開啟更快，選完按完成即可\n"
                         + "・有新版會通知，可選擇更新\n"
@@ -430,16 +439,21 @@ public class MainActivity extends Activity {
     private void refresh() {
         boolean running = AdBlockVpnService.running;
         boolean paused = AdBlockVpnService.isPaused();
-        statusView.setText(paused
+        boolean bypassed = AdBlockVpnService.isBypassed();
+        statusView.setText(bypassed
+                ? "狀態：網路異常，已自動放行（約 " + Prefs.pauseMinutesLeft(
+                        AdBlockVpnService.bypassUntil, System.currentTimeMillis())
+                        + " 分鐘後自動恢復擋廣告）"
+                : paused
                 ? "狀態：暫停中（約 " + Prefs.pauseMinutesLeft(
                         AdBlockVpnService.pausedUntil, System.currentTimeMillis())
                         + " 分鐘後自動恢復）"
                 : (running ? "狀態：運作中" : "狀態：未開啟"));
-        statusView.setTextColor(paused ? Color.rgb(200, 130, 20)
+        statusView.setTextColor((paused || bypassed) ? Color.rgb(200, 130, 20)
                 : running ? Color.rgb(20, 110, 180) : Color.rgb(120, 120, 120));
         toggleBtn.setText(running ? "關閉廣告結界" : "開啟廣告結界");
         pauseBtn.setVisibility(running ? View.VISIBLE : View.GONE);
-        pauseBtn.setText(paused ? "立即恢復擋廣告" : "暫停 5 分鐘");
+        pauseBtn.setText((paused || bypassed) ? "立即恢復擋廣告" : "暫停 5 分鐘");
         int excludedCount = Prefs.excludedApps(this).size();
         excludeBtn.setText("選擇要排除的 App（已排除 " + excludedCount + " 個）");
         boolean bootOn = Prefs.bootAutoStart(this);
@@ -472,6 +486,8 @@ public class MainActivity extends Activity {
     }
 
     private void refreshDiag() {
+        String health = Prefs.health(this);
+        healthView.setText(health.length() > 0 ? health : "（尚無健康狀態紀錄）");
         boolean on = Prefs.diagEnabled(this);
         diagToggleBtn.setText(on ? "關閉診斷" : "開啟診斷");
         List<String> entries = Prefs.diagRecent(this);
@@ -533,7 +549,7 @@ public class MainActivity extends Activity {
     private String currentVersionName() {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (Exception e) { return "1.2"; }
+        } catch (Exception e) { return "1.3"; }
     }
 
     private int currentVersionCode() {

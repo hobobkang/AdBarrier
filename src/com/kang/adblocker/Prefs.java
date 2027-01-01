@@ -149,6 +149,13 @@ public final class Prefs {
         return stored > now ? stored : 0;
     }
 
+    /** As above, but capped: a wall-clock jump backwards must not turn a
+     *  5-minute pause / 5-minute bypass into hours. */
+    public static long normalizeUntil(long stored, long now, long maxMs) {
+        if (stored <= now) return 0;
+        return Math.min(stored, now + maxMs);
+    }
+
     /** Pure helper (desktop-testable): minutes remaining, rounded up; 0 if not paused. */
     public static int pauseMinutesLeft(long pausedUntil, long now) {
         if (pausedUntil <= now) return 0;
@@ -234,6 +241,50 @@ public final class Prefs {
     public static void clearPendingDownload(Context c) {
         sp(c).edit().remove("pendingDownloadId").remove("pendingDownloadSize")
                 .remove("pendingDownloadSha256").commit();
+    }
+
+    // Fail-open bypass: epoch millis until which filtering is automatically
+    // bypassed after sustained network failure (0 = not bypassed). Persisted
+    // like pause so process death does not silently end or extend it.
+    public static long bypassUntil(Context c) {
+        return sp(c).getLong("bypassUntil", 0);
+    }
+
+    public static void setBypassUntil(Context c, long until) {
+        sp(c).edit().putLong("bypassUntil", until).commit();
+    }
+
+    // Health diagnostics (local only, never uploaded): upstreams, last
+    // success/failure, reader state. Written by the service, read by the
+    // diagnostics section so a screenshot shows what happened.
+    public static void saveHealth(Context c, String text) {
+        sp(c).edit().putString("health", text).apply();
+    }
+
+    public static String health(Context c) {
+        return sp(c).getString("health", "");
+    }
+
+    /** Recent automatic-bypass events, newest first, capped. */
+    public static void addBypassEvent(Context c, String event) {
+        String raw = sp(c).getString("bypassLog", "");
+        StringBuilder sb = new StringBuilder(event);
+        if (raw != null && raw.length() > 0) {
+            String[] lines = raw.split("\n");
+            for (int i = 0; i < Math.min(lines.length, 9); i++) {
+                if (lines[i].length() > 0) sb.append('\n').append(lines[i]);
+            }
+        }
+        sp(c).edit().putString("bypassLog", sb.toString()).apply();
+    }
+
+    public static List<String> bypassLog(Context c) {
+        String raw = sp(c).getString("bypassLog", "");
+        List<String> list = new ArrayList<String>();
+        if (raw != null && raw.length() > 0) {
+            for (String line : raw.split("\n")) if (line.length() > 0) list.add(line);
+        }
+        return list;
     }
 
     public static void setRunning(Context c, boolean running) {

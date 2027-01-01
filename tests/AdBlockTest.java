@@ -1,6 +1,7 @@
 import com.kang.adblocker.BlockRules;
 import com.kang.adblocker.Dns;
 import com.kang.adblocker.ForwardPolicy;
+import com.kang.adblocker.HealthPolicy;
 import com.kang.adblocker.IpUdp;
 import com.kang.adblocker.Prefs;
 import com.kang.adblocker.UpdateCheck;
@@ -284,6 +285,78 @@ public class AdBlockTest {
         ok(UpdateCheck.isOfficialApkUrl(
                 "https://github.com/hobobkang/AdBarrier/releases/download/v1.3/AdBarrier-v1.3.apk"),
                 "official url accepted");
+
+        // --- vc14: fail-open health policy ---
+        // Network switch burst: many failures in 2s, then success -> no bypass.
+        HealthPolicy.Tracker h1 = new HealthPolicy.Tracker();
+        boolean bypass = false;
+        for (int i = 0; i < 20; i++) bypass |= h1.onFailure(1000 + i * 100);
+        ok(!bypass, "switch burst failures do not bypass");
+        h1.onSuccess();
+        ok(h1.failStreak() == 0, "success resets failure streak");
+        // Sustained failure: 8+ failures spanning >=15s, zero success -> bypass once.
+        HealthPolicy.Tracker h2 = new HealthPolicy.Tracker();
+        bypass = false;
+        for (int i = 0; i < 7; i++) bypass |= h2.onFailure(i * 3000L);
+        ok(!bypass, "7 sustained failures not yet bypass");
+        ok(h2.onFailure(21000), "8th sustained failure triggers bypass");
+        ok(!h2.onFailure(22000), "bypass triggers once, streak reset");
+        // Backoff escalates without success, resets after success.
+        HealthPolicy.Tracker h3 = new HealthPolicy.Tracker();
+        ok(h3.nextBypassMs() == 60000, "first bypass 60s");
+        ok(h3.nextBypassMs() == 120000, "second bypass 120s");
+        ok(h3.nextBypassMs() == 300000, "third bypass 300s");
+        ok(h3.nextBypassMs() == 300000, "bypass capped at 300s");
+        h3.onSuccess();
+        ok(h3.nextBypassMs() == 60000, "success resets bypass backoff");
+        // Reader deaths: rebuild a few times, then bypass; old deaths expire.
+        HealthPolicy.Tracker h4 = new HealthPolicy.Tracker();
+        ok(h4.onReaderDeath(0) == HealthPolicy.ACTION_REBUILD, "reader death 1 rebuild");
+        ok(h4.onReaderDeath(1000) == HealthPolicy.ACTION_REBUILD, "reader death 2 rebuild");
+        ok(h4.onReaderDeath(2000) == HealthPolicy.ACTION_REBUILD, "reader death 3 rebuild");
+        ok(h4.onReaderDeath(3000) == HealthPolicy.ACTION_BYPASS, "reader death 4 bypass");
+        HealthPolicy.Tracker h5 = new HealthPolicy.Tracker();
+        h5.onReaderDeath(0); h5.onReaderDeath(1000); h5.onReaderDeath(2000);
+        ok(h5.onReaderDeath(HealthPolicy.READER_DEATH_WINDOW_MS + 3000)
+                == HealthPolicy.ACTION_REBUILD, "old reader deaths expire from window");
+        // Underlying network choice: validated beats unvalidated Wi-Fi
+        // (login page), Wi-Fi beats cellular when both validated.
+        ok(HealthPolicy.networkScore(true, true, false, true, false)
+                > HealthPolicy.networkScore(true, false, true, false, false),
+                "validated cellular beats unvalidated wifi");
+        ok(HealthPolicy.networkScore(true, true, true, false, false)
+                > HealthPolicy.networkScore(true, true, false, true, false),
+                "validated wifi beats validated cellular");
+        ok(HealthPolicy.networkScore(false, true, true, false, true) == -1,
+                "no-internet network rejected");
+
+        // Streak must not survive bypass/pause teardown (review blocker):
+        // trigger bypass, feed more in-flight failures, teardown resets,
+        // one failure after recovery must not re-trigger.
+        HealthPolicy.Tracker h6 = new HealthPolicy.Tracker();
+        for (int i = 0; i < 7; i++) h6.onFailure(i * 3000L);
+        ok(h6.onFailure(21000), "h6 bypass triggered");
+        for (int i = 0; i < 20; i++) h6.onFailure(21500 + i * 10);
+        h6.resetStreak();   // enterBypassLocked / teardown
+        ok(!h6.onFailure(90000), "one failure after bypass recovery no re-trigger");
+        ok(h6.failStreak() == 1, "streak restarts from zero after teardown");
+        // Pause path: 7 failures, pause teardown resets, 1 failure after
+        // resume must not bypass.
+        HealthPolicy.Tracker h7 = new HealthPolicy.Tracker();
+        for (int i = 0; i < 7; i++) h7.onFailure(i * 3000L);
+        h7.resetStreak();
+        ok(!h7.onFailure(400000), "one failure after pause resume no bypass");
+        // resetStreak keeps bypass backoff level.
+        HealthPolicy.Tracker h8 = new HealthPolicy.Tracker();
+        ok(h8.nextBypassMs() == 60000, "h8 first bypass");
+        h8.resetStreak();
+        ok(h8.nextBypassMs() == 120000, "resetStreak keeps backoff level");
+        // Clock-jump cap on persisted pause/bypass.
+        ok(Prefs.normalizeUntil(1000 + 86400000L, 1000, 300000) == 301000,
+                "persisted bypass capped at 5 min");
+        ok(Prefs.normalizeUntil(1000 + 60000, 1000, 300000) == 61000,
+                "normal persisted bypass honoured");
+        ok(Prefs.normalizeUntil(500, 1000, 300000) == 0, "expired bypass cleared");
 
         System.out.println("AdBlockTest OK (" + checks + " checks), builtin=" + rules.builtinCount()
                 + ", malicious=" + BlockRules.maliciousCount());
